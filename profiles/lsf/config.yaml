@@ -1,0 +1,15 @@
+# Snakemake workflow profile for IBM LSF (snakemake-executor-plugin-lsf).
+# Usage: pixi run flames-lsf --configfile config/my_config.yaml
+# Per-rule mem_mb / runtime come from the `resources:` block of the pipeline config.
+executor: lsf
+jobs: 50
+latency-wait: 60
+retries: 1
+rerun-incomplete: true
+printshellcmds: true
+keep-going: true
+default-resources:
+  lsf_queue: "voltron_normal"   # change to your queue
+  # lsf_project: "my_project"
+  mem_mb: 8000
+  runtime: 240

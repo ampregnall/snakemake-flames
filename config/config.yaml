@@ -1,0 +1,132 @@
+# =============================================================================
+# FLAMES pipeline configuration
+#
+# Relative paths are resolved against the project directory (where pixi.toml is).
+# Any top-level block (finemap, magma, pops, flames, build) can be overridden
+# per trait by repeating it inside that trait's entry.
+# =============================================================================
+
+outdir: results
+build: GRCh38            # GRCh37 or GRCh38 — must match sumstats / credible-set positions
+allow_unpinned_tools: false   # true = only warn if resources/ differs from tools.yaml (for testing fixes)
+
+# -----------------------------------------------------------------------------
+# Traits. Each trait runs in one of two modes:
+#   mode: sumstats   pipeline finds lead loci + fine-maps (needs chr/pos/ea/nea/beta/se/p)
+#   mode: credsets   you supply credible sets; sumstats are still used for MAGMA
+#                    (only snp/p/n needed) unless MAGMA/PoPS outputs are precomputed
+# -----------------------------------------------------------------------------
+traits:
+
+  # --- Example 1: full pipeline from summary statistics ----------------------
+  hcm:
+    mode: sumstats
+    sumstats:
+      path: /path/to/hcm_meta_1.txt
+      sep: auto                 # auto | "\t" | "," | whitespace
+      columns:                  # canonical name -> column in YOUR file
+        snp: MarkerName         # rsID (must match the MAGMA reference .bim)
+        chr: Chromosome
+        pos: Position
+        ea: Allele1             # effect allele
+        nea: Allele2            # other allele
+        beta: Effect
+        se: StdErr
+        p: P-value
+        eaf: Freq1              # optional (used only for finemap.min_maf)
+        # n: N                  # per-variant sample size column, or…
+      n: 74259                  # …a constant sample size
+
+  # --- Example 2: start from your own credible sets --------------------------
+  # ldl_susie:
+  #   mode: credsets
+  #   credsets:
+  #     # One long table with a locus column, a list of files, or a glob of per-locus files
+  #     path: /path/to/ldl_susie_credsets.tsv
+  #     columns:
+  #       locus: region           # required for a single long table
+  #       cs: cs                  # optional: multiple credible sets per locus (SuSiE L>1)
+  #       variant: variant_id     # CHR:POS:A1:A2 (or CHR_POS_A1_A2, chr-prefixed OK)…
+  #       # chr: CHR              # …or map chr/pos/ea/nea separately
+  #       # pos: BP
+  #       # ea: A1
+  #       # nea: A2
+  #       pip: pip
+  #     subset_interval: null     # e.g. 0.95 to trim each set by cumulative PIP
+  #   sumstats:                   # still needed for MAGMA
+  #     path: /path/to/ldl_sumstats.tsv.gz
+  #     columns: {snp: rsid, p: pval, n: n_total}
+  #   # Skip MAGMA / PoPS by pointing at existing outputs (all optional):
+  #   # precomputed:
+  #   #   magma_prefix: /path/to/ldl-magma      # expects .genes.out + .genes.raw
+  #   #   magma_tissue: /path/to/ldl-magma-gtex.gsa.out
+  #   #   pops_preds:   /path/to/ldl-pops.preds
+
+# -----------------------------------------------------------------------------
+# Lead-locus identification + fine-mapping (mode: sumstats)
+# -----------------------------------------------------------------------------
+finemap:
+  p_threshold: 5.0e-8
+  clump_distance: 1000000   # leads closer than this are merged into one locus (bp)
+  window: 500000            # +/- bp around each lead to fine-map (also the FLAMES locus bounds)
+  prior_sd: 0.15            # Wakefield prior SD on the effect size (0.15 quant.; ~0.2 log-OR)
+  credible_interval: 0.99
+  min_maf: 0.0              # needs sumstats.columns.eaf if > 0
+  exclude_regions: []       # e.g. ["6:28510120-33480577"] to drop the MHC (GRCh38)
+  gene_loc: null            # optional gene location file for nearest-gene in lead report
+                            # (defaults to magma.gene_loc if that is set)
+
+# -----------------------------------------------------------------------------
+# MAGMA (not on conda: install the binary or load a module)
+# -----------------------------------------------------------------------------
+magma:
+  bin: magma
+  setup_cmd: ""             # e.g. "module load magma/1.07a"
+  bfile: /path/to/MAGMA/1000G_GRCh38/1000G_all_hg38
+  gene_annot: /path/to/MAGMA/1000G_GRCh38/GRCh38.genes.ensg.genes.annot
+  # Or leave gene_annot null and build it from a gene location file:
+  gene_loc: null            # e.g. /path/to/ENSGv110.coding.genes.txt
+  annotate_window: ""       # e.g. "35,10" (kb up/downstream) for magma --annotate
+  gene_model: snp-wise=mean
+  gene_covar: /path/to/FLAMES_data/gtex_v8_ts_avg_log2TPM.txt
+  extra_args: ""
+
+# -----------------------------------------------------------------------------
+# PoPS
+# -----------------------------------------------------------------------------
+pops:
+  script: resources/pops/pops.py          # pinned in tools.yaml; checked out by `pixi run setup`
+  gene_annot: /path/to/pops_features_full/gene_annot.txt
+  feature_prefix: /path/to/pops_features_full/munged_features/pops_features
+  num_feature_chunks: 116                 # 116 = full feature set; 99 = pathway-naive
+  control_features: /path/to/pops_features_full/control.features
+  extra_args: ""
+
+# -----------------------------------------------------------------------------
+# FLAMES
+# -----------------------------------------------------------------------------
+flames:
+  repo: resources/FLAMES                  # pinned in tools.yaml; checked out by `pixi run setup`
+  annotation_dir: /path/to/Annotation_data
+  credset_95: false       # false: use the credible sets as supplied (99% by default here)
+  setup_cmd: ""           # run before FLAMES annotate, e.g. "module load vep/110"
+
+  # Local VEP / CADD. Leave unset and FLAMES queries the Ensembl VEP and CADD web APIs
+  # once per credible-set variant: slow, and fails on compute nodes without internet.
+  vep:
+    bin: null             # e.g. /path/to/ensembl-vep/vep  (or "vep" if on PATH / via setup_cmd)
+    cache: null           # VEP cache dir (passed as --dir_cache); must match `build`
+    extra_args: ""        # appended to the VEP command, e.g. "--cache_version 110 --fork 4"
+  cadd:
+    file: null            # tabix-indexed CADD file matching `build`, e.g. whole_genome_SNVs.tsv.gz
+    tabix: tabix          # tabix is provided by the flames pixi env
+  annotate_extra_args: "" # e.g. "-f 750000"
+  score_extra_args: ""    # e.g. "-w 0.725"
+
+# -----------------------------------------------------------------------------
+# Per-rule cluster resources (mem in MB, runtime in minutes). Defaults shown.
+# -----------------------------------------------------------------------------
+# resources:
+#   credible_sets: {mem_mb: 36000, runtime: 240}
+#   magma_gene:    {mem_mb: 16000, runtime: 1440}
+#   pops:          {mem_mb: 16000, runtime: 720}

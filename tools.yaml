@@ -1,0 +1,16 @@
+# Pinned third-party tools. `pixi run setup` clones/checks out exactly these commits
+# into `path`, and the pipeline refuses to run if the checkout differs (see README).
+#
+# To move a pin (e.g. after pushing a fix to your fork):
+#   pixi run pin FLAMES <branch|tag|sha> [--url https://github.com/<you>/FLAMES.git]
+# This resolves the ref to a full SHA, rewrites the entry below and checks it out.
+
+FLAMES:
+  url: https://github.com/Marijn-Schipper/FLAMES.git
+  commit: 159e83a6c6bc5ad42e5f8b7e5b4722a727575935
+  path: resources/FLAMES
+
+pops:
+  url: https://github.com/FinucaneLab/pops.git
+  commit: 76eb86cba10254490003c8f4dc7ff5ce492d3667
+  path: resources/pops

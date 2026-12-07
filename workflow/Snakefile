@@ -1,0 +1,602 @@
+# =============================================================================
+# FLAMES pipeline
+#
+#   sumstats ──► prepare ──► finemap (lead loci + ABF credible sets) ─┐
+#                  │                                                  │
+#                  └──► MAGMA gene ──► MAGMA tissue (GTEx) ──┐        │
+#                              └─────► PoPS ─────────────────┴► FLAMES annotate ─► FLAMES score
+#
+#   mode: sumstats  -> everything above
+#   mode: credsets  -> user credible sets replace the finemap step
+#                      (sumstats still feed MAGMA unless MAGMA/PoPS outputs are precomputed)
+#
+# Run with:  pixi run flames --configfile config/config.yaml --cores 4
+# =============================================================================
+
+import copy
+import glob
+import json
+import os
+import shlex
+import sys
+
+from snakemake.exceptions import WorkflowError
+from snakemake.logging import logger
+from snakemake.utils import min_version
+
+min_version("8.0")
+
+WORKFLOW_DIR = os.path.abspath(workflow.basedir)
+PROJECT_DIR = os.path.dirname(WORKFLOW_DIR)
+SCRIPTS = os.path.join(WORKFLOW_DIR, "scripts")
+PIXI_MANIFEST = os.path.join(PROJECT_DIR, "pixi.toml")
+
+
+# -----------------------------------------------------------------------------
+# Config defaults + helpers
+# -----------------------------------------------------------------------------
+DEFAULTS = {
+    "outdir": "results",
+    # Set true while testing local edits to resources/FLAMES or resources/pops:
+    # pin mismatches / uncommitted changes then only warn (the commit is still logged).
+    "allow_unpinned_tools": False,
+    "build": "GRCh38",
+    "pixi": "pixi",
+    "finemap": {
+        "p_threshold": 5e-8,
+        "clump_distance": 1_000_000,
+        "window": 500_000,
+        "prior_sd": 0.15,
+        "credible_interval": 0.99,
+        "min_maf": 0.0,
+        "exclude_regions": [],
+        "gene_loc": None,
+    },
+    "magma": {
+        "bin": "magma",
+        "setup_cmd": "",
+        "bfile": None,
+        "gene_annot": None,
+        "gene_loc": None,
+        "annotate_window": "",
+        "gene_model": "snp-wise=mean",
+        "gene_covar": None,
+        "extra_args": "",
+    },
+    "pops": {
+        "script": "resources/pops/pops.py",
+        "gene_annot": None,
+        "feature_prefix": None,
+        "num_feature_chunks": 116,
+        "control_features": None,
+        "extra_args": "",
+    },
+    "flames": {
+        "repo": "resources/FLAMES",
+        "annotation_dir": None,
+        "credset_95": False,
+        "setup_cmd": "",
+        # Local VEP / CADD. Unset -> FLAMES queries the Ensembl VEP / CADD web APIs per variant.
+        "vep": {"bin": None, "cache": None, "extra_args": ""},
+        "cadd": {"file": None, "tabix": "tabix"},
+        "annotate_extra_args": "",
+        "score_extra_args": "",
+    },
+    "resources": {
+        "prepare_sumstats": {"mem_mb": 16000, "runtime": 60},
+        "credible_sets": {"mem_mb": 36000, "runtime": 240},
+        "magma_annotate": {"mem_mb": 8000, "runtime": 60},
+        "magma_gene": {"mem_mb": 16000, "runtime": 1440},
+        "magma_tissue": {"mem_mb": 8000, "runtime": 120},
+        "pops": {"mem_mb": 16000, "runtime": 720},
+        "flames_annotate": {"mem_mb": 8000, "runtime": 720},
+        "flames_score": {"mem_mb": 8000, "runtime": 120},
+    },
+}
+
+
+def deep_merge(base, override):
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+CFG = deep_merge(DEFAULTS, {k: v for k, v in config.items() if k != "traits"})
+TRAITS = config.get("traits") or {}
+if not TRAITS:
+    raise WorkflowError("Config must define at least one entry under `traits:`")
+
+OUTDIR = os.path.abspath(CFG["outdir"])
+PIXI = f"{CFG['pixi']} run --frozen --manifest-path {shlex.quote(PIXI_MANIFEST)}"
+
+
+def project_path(p):
+    """Resolve paths relative to the project directory (where pixi.toml lives)."""
+    if p is None:
+        return None
+    p = os.path.expanduser(str(p))
+    return p if os.path.isabs(p) else os.path.join(PROJECT_DIR, p)
+
+
+def trait_cfg(trait):
+    """Global settings with per-trait overrides (any top-level block may be overridden)."""
+    t = TRAITS[trait]
+    merged = deep_merge(CFG, {k: v for k, v in t.items() if k in CFG})
+    merged["mode"] = t.get("mode", "sumstats")
+    merged["sumstats"] = t.get("sumstats") or {}
+    merged["credsets"] = t.get("credsets") or {}
+    merged["precomputed"] = t.get("precomputed") or {}
+    return merged
+
+
+def validate(trait):
+    c = trait_cfg(trait)
+    mode = c["mode"]
+    if mode not in ("sumstats", "credsets"):
+        raise WorkflowError(f"[{trait}] mode must be 'sumstats' or 'credsets', got {mode!r}")
+    pre = c["precomputed"]
+    needs_sumstats = mode == "sumstats" or not pre.get("magma_prefix")
+    if needs_sumstats:
+        ss = c["sumstats"]
+        if not ss.get("path"):
+            raise WorkflowError(
+                f"[{trait}] sumstats.path is required "
+                + ("(mode: sumstats)" if mode == "sumstats" else "for MAGMA unless precomputed.magma_prefix is given")
+            )
+        cols = ss.get("columns") or {}
+        req = ["snp", "p"] + (["chr", "pos", "ea", "nea", "beta", "se"] if mode == "sumstats" else [])
+        miss = [k for k in req if not cols.get(k)]
+        if miss:
+            raise WorkflowError(f"[{trait}] sumstats.columns missing: {miss}")
+        if not cols.get("n") and ss.get("n") is None:
+            raise WorkflowError(f"[{trait}] provide sumstats.columns.n or a constant sumstats.n")
+        if not c["magma"]["bfile"]:
+            raise WorkflowError(f"[{trait}] magma.bfile is required")
+        if not (c["magma"]["gene_annot"] or c["magma"]["gene_loc"]):
+            raise WorkflowError(f"[{trait}] set magma.gene_annot (or magma.gene_loc to build it)")
+    if mode == "credsets":
+        if not c["credsets"].get("path"):
+            raise WorkflowError(f"[{trait}] credsets.path is required in mode: credsets")
+        if not (c["credsets"].get("columns") or {}).get("pip"):
+            raise WorkflowError(f"[{trait}] credsets.columns.pip is required")
+    if not pre.get("magma_tissue") and not c["magma"]["gene_covar"]:
+        raise WorkflowError(f"[{trait}] magma.gene_covar (GTEx tissue file) is required")
+    if not pre.get("pops_preds"):
+        for k in ("gene_annot", "feature_prefix", "control_features"):
+            if not c["pops"][k]:
+                raise WorkflowError(f"[{trait}] pops.{k} is required")
+    if not c["flames"]["annotation_dir"]:
+        raise WorkflowError(f"[{trait}] flames.annotation_dir is required")
+    vep = c["flames"]["vep"] or {}
+    if vep.get("cache") and not vep.get("bin"):
+        raise WorkflowError(f"[{trait}] flames.vep.cache is set but flames.vep.bin is not")
+    cadd = c["flames"]["cadd"] or {}
+    if cadd.get("file") and not cadd.get("tabix"):
+        raise WorkflowError(f"[{trait}] flames.cadd.file needs flames.cadd.tabix")
+
+
+for _t in TRAITS:
+    validate(_t)
+
+
+# -----------------------------------------------------------------------------
+# Pinned tools (tools.yaml): make sure resources/ holds exactly the pinned commits
+# -----------------------------------------------------------------------------
+sys.path.insert(0, WORKFLOW_DIR)
+import tools as pinned_tools  # noqa: E402
+
+
+def check_pinned_tools():
+    used = set()
+    for t in TRAITS:
+        c = trait_cfg(t)
+        used.add(os.path.realpath(project_path(c["flames"]["repo"])))
+        if not c["precomputed"].get("pops_preds"):
+            used.add(os.path.realpath(os.path.dirname(project_path(c["pops"]["script"]))))
+    pins = pinned_tools.load_pins()
+    by_path = {str(p["abspath"]): (name, p) for name, p in pins.items()}
+    problems = []
+    for path in sorted(used):
+        if path not in by_path:
+            logger.warning(f"Tool directory {path} is not pinned in tools.yaml; results are not reproducible.")
+            continue
+        name, pin = by_path[path]
+        st = pinned_tools.status(pin)
+        if not st["matches"]:
+            problems.append(pinned_tools.describe(name, pin, st))
+    if problems:
+        msg = "\n  ".join(problems)
+        if CFG["allow_unpinned_tools"]:
+            logger.warning(f"Tools differ from tools.yaml (allow_unpinned_tools: true):\n  {msg}")
+        else:
+            raise WorkflowError(
+                f"Tools differ from tools.yaml:\n  {msg}\n"
+                "Run `pixi run setup` to check out the pinned commits, `pixi run pin ...` to move a pin, "
+                "or set `allow_unpinned_tools: true` while testing local changes."
+            )
+
+
+check_pinned_tools()
+
+
+def git_stamp(label, repo):
+    """Shell snippet recording the exact tool commit (and -dirty) at the top of a log."""
+    return f'echo "{label} commit: $(git -C {shlex.quote(repo)} describe --always --dirty --abbrev=40)"'
+
+wildcard_constraints:
+    trait="|".join(map(lambda s: s.replace(".", r"\."), TRAITS)),
+
+
+def run_shell(cmd):
+    """shell() formats its argument; escape braces (e.g. JSON column maps) first."""
+    shell(cmd.replace("{", "{{").replace("}", "}}"))
+
+
+def res(rule_name, key):
+    return CFG["resources"].get(rule_name, {}).get(key)
+
+
+# -----------------------------------------------------------------------------
+# Output paths
+# -----------------------------------------------------------------------------
+def P(trait, *parts):
+    return os.path.join(OUTDIR, trait, *parts)
+
+
+def magma_prefix(trait):
+    pre = trait_cfg(trait)["precomputed"].get("magma_prefix")
+    return project_path(pre) if pre else P(trait, "magma", trait)
+
+
+def magma_tissue_file(trait):
+    pre = trait_cfg(trait)["precomputed"].get("magma_tissue")
+    return project_path(pre) if pre else P(trait, "magma", f"{trait}.gtex.gsa.out")
+
+
+def pops_preds(trait):
+    pre = trait_cfg(trait)["precomputed"].get("pops_preds")
+    return project_path(pre) if pre else P(trait, "pops", f"{trait}.preds")
+
+
+def magma_gene_annot():
+    annot = CFG["magma"]["gene_annot"]
+    return project_path(annot) if annot else os.path.join(OUTDIR, "_shared", "magma.genes.annot")
+
+
+def credset_inputs(trait):
+    paths = trait_cfg(trait)["credsets"]["path"]
+    paths = paths if isinstance(paths, list) else [paths]
+    out = []
+    for p in paths:
+        p = project_path(p)
+        hits = sorted(glob.glob(p)) if any(ch in p for ch in "*?[") else [p]
+        if not hits:
+            raise WorkflowError(f"[{trait}] no credible-set files match {p}")
+        out.extend(hits)
+    return out
+
+
+# -----------------------------------------------------------------------------
+rule all:
+    input:
+        expand(os.path.join(OUTDIR, "{trait}", "flames", "scores", "scores.done"), trait=TRAITS),
+
+
+# -----------------------------------------------------------------------------
+# 1. Standardise summary statistics + MAGMA input
+# -----------------------------------------------------------------------------
+def prepare_args(wc, input, output, log):
+    c = trait_cfg(wc.trait)
+    ss = c["sumstats"]
+    needs = "magma,finemap" if c["mode"] == "sumstats" else "magma"
+    args = [
+        "--sumstats", project_path(ss["path"]),
+        "--columns", json.dumps(ss.get("columns") or {}),
+        "--sep", ss.get("sep", "auto"),
+        "--needs", needs,
+        "--out-std", output.std,
+        "--out-magma", output.magma,
+        "--log", log[0],
+    ]
+    if ss.get("n") is not None:
+        args += ["--n", str(ss["n"])]
+    return " ".join(shlex.quote(str(a)) for a in args)
+
+
+rule prepare_sumstats:
+    input:
+        lambda wc: project_path(trait_cfg(wc.trait)["sumstats"]["path"]),
+    output:
+        std=P("{trait}", "sumstats", "{trait}.std.tsv.gz"),
+        magma=P("{trait}", "magma", "{trait}.magma_input.tsv"),
+    log:
+        P("{trait}", "logs", "prepare_sumstats.log"),
+    resources:
+        mem_mb=res("prepare_sumstats", "mem_mb"),
+        runtime=res("prepare_sumstats", "runtime"),
+    run:
+        a = prepare_args(wildcards, input, output, log)
+        run_shell(f"{PIXI} -e finemap python {SCRIPTS}/prepare_sumstats.py {a}")
+
+
+# -----------------------------------------------------------------------------
+# 2. Credible sets: fine-map from sumstats, or import user credible sets
+# -----------------------------------------------------------------------------
+def credible_sets_input(wc):
+    c = trait_cfg(wc.trait)
+    if c["mode"] == "sumstats":
+        return [P(wc.trait, "sumstats", f"{wc.trait}.std.tsv.gz")]
+    return credset_inputs(wc.trait)
+
+
+rule credible_sets:
+    input:
+        credible_sets_input,
+    output:
+        index=P("{trait}", "flames", "index.tsv"),
+        loci=P("{trait}", "flames", "genomic_loci.tsv"),
+        leads=P("{trait}", "finemap", "lead_variants.tsv"),
+        credsets=P("{trait}", "finemap", "credible_sets.tsv"),
+        credset_dir=directory(P("{trait}", "flames", "credsets")),
+    log:
+        P("{trait}", "logs", "credible_sets.log"),
+    resources:
+        mem_mb=res("credible_sets", "mem_mb"),
+        runtime=res("credible_sets", "runtime"),
+    run:
+        c = trait_cfg(wildcards.trait)
+        common = [
+            "--out-dir", os.path.dirname(output.leads),
+            "--credset-dir", output.credset_dir,
+            "--annot-dir", P(wildcards.trait, "flames", "annotate"),
+            "--index-out", output.index,
+            "--loci-out", output.loci,
+            "--log", log[0],
+        ]
+        fm = c["finemap"]
+        if c["mode"] == "sumstats":
+            args = [
+                "--sumstats", input[0],
+                "--p-threshold", fm["p_threshold"],
+                "--clump-distance", fm["clump_distance"],
+                "--window", fm["window"],
+                "--prior-sd", fm["prior_sd"],
+                "--credible-interval", fm["credible_interval"],
+                "--min-maf", fm["min_maf"],
+            ]
+            if fm.get("exclude_regions"):
+                args += ["--exclude-regions", *fm["exclude_regions"]]
+            gene_loc = fm.get("gene_loc") or c["magma"].get("gene_loc")
+            if gene_loc:
+                args += ["--gene-loc", project_path(gene_loc)]
+            script = "finemap.py"
+        else:
+            cs = c["credsets"]
+            args = [
+                "--credsets", *input,
+                "--columns", json.dumps(cs.get("columns") or {}),
+                "--sep", cs.get("sep", "auto"),
+                "--window", fm["window"],
+            ]
+            if cs.get("subset_interval"):
+                args += ["--subset-interval", cs["subset_interval"]]
+            script = "import_credsets.py"
+        a = " ".join(shlex.quote(str(x)) for x in args + common)
+        run_shell(f"{PIXI} -e finemap python {SCRIPTS}/{script} {a}")
+
+
+# -----------------------------------------------------------------------------
+# 3. MAGMA
+# -----------------------------------------------------------------------------
+def magma_cmd():
+    setup = CFG["magma"].get("setup_cmd") or ""
+    return (f"{setup} && " if setup else "") + CFG["magma"]["bin"]
+
+
+rule magma_annotate:
+    """Only used when magma.gene_annot is not supplied."""
+    input:
+        bim=lambda wc: project_path(CFG["magma"]["bfile"]) + ".bim",
+        gene_loc=lambda wc: project_path(CFG["magma"]["gene_loc"]),
+    output:
+        os.path.join(OUTDIR, "_shared", "magma.genes.annot"),
+    params:
+        prefix=os.path.join(OUTDIR, "_shared", "magma"),
+        window=lambda wc: f"window={CFG['magma']['annotate_window']}" if CFG["magma"]["annotate_window"] else "",
+        magma=magma_cmd(),
+    log:
+        os.path.join(OUTDIR, "_shared", "logs", "magma_annotate.log"),
+    resources:
+        mem_mb=res("magma_annotate", "mem_mb"),
+        runtime=res("magma_annotate", "runtime"),
+    shell:
+        "{params.magma} --annotate {params.window} --snp-loc {input.bim} "
+        "--gene-loc {input.gene_loc} --out {params.prefix} > {log} 2>&1"
+
+
+rule magma_gene:
+    input:
+        pval=P("{trait}", "magma", "{trait}.magma_input.tsv"),
+        annot=magma_gene_annot(),
+    output:
+        out=P("{trait}", "magma", "{trait}.genes.out"),
+        raw=P("{trait}", "magma", "{trait}.genes.raw"),
+    params:
+        prefix=lambda wc: P(wc.trait, "magma", wc.trait),
+        bfile=lambda wc: project_path(trait_cfg(wc.trait)["magma"]["bfile"]),
+        model=lambda wc: trait_cfg(wc.trait)["magma"]["gene_model"],
+        extra=lambda wc: trait_cfg(wc.trait)["magma"]["extra_args"],
+        magma=magma_cmd(),
+    log:
+        P("{trait}", "logs", "magma_gene.log"),
+    resources:
+        mem_mb=res("magma_gene", "mem_mb"),
+        runtime=res("magma_gene", "runtime"),
+    shell:
+        "{params.magma} --bfile {params.bfile} --gene-annot {input.annot} "
+        "--pval {input.pval} use=SNP,P ncol=N --gene-model {params.model} "
+        "{params.extra} --out {params.prefix} > {log} 2>&1"
+
+
+rule magma_tissue:
+    input:
+        raw=lambda wc: magma_prefix(wc.trait) + ".genes.raw",
+        covar=lambda wc: project_path(trait_cfg(wc.trait)["magma"]["gene_covar"]),
+    output:
+        P("{trait}", "magma", "{trait}.gtex.gsa.out"),
+    params:
+        prefix=lambda wc: P(wc.trait, "magma", f"{wc.trait}.gtex"),
+        magma=magma_cmd(),
+    log:
+        P("{trait}", "logs", "magma_tissue.log"),
+    resources:
+        mem_mb=res("magma_tissue", "mem_mb"),
+        runtime=res("magma_tissue", "runtime"),
+    shell:
+        "{params.magma} --gene-results {input.raw} --gene-covar {input.covar} "
+        "--out {params.prefix} > {log} 2>&1"
+
+
+# -----------------------------------------------------------------------------
+# 4. PoPS
+# -----------------------------------------------------------------------------
+rule pops:
+    input:
+        genes_out=lambda wc: magma_prefix(wc.trait) + ".genes.out",
+        genes_raw=lambda wc: magma_prefix(wc.trait) + ".genes.raw",
+        script=lambda wc: project_path(trait_cfg(wc.trait)["pops"]["script"]),
+    output:
+        P("{trait}", "pops", "{trait}.preds"),
+    params:
+        magma_prefix=lambda wc: magma_prefix(wc.trait),
+        out_prefix=lambda wc: P(wc.trait, "pops", wc.trait),
+        gene_annot=lambda wc: project_path(trait_cfg(wc.trait)["pops"]["gene_annot"]),
+        features=lambda wc: project_path(trait_cfg(wc.trait)["pops"]["feature_prefix"]),
+        chunks=lambda wc: trait_cfg(wc.trait)["pops"]["num_feature_chunks"],
+        control=lambda wc: project_path(trait_cfg(wc.trait)["pops"]["control_features"]),
+        extra=lambda wc: trait_cfg(wc.trait)["pops"]["extra_args"],
+        stamp=lambda wc: git_stamp("PoPS", os.path.dirname(project_path(trait_cfg(wc.trait)["pops"]["script"]))),
+    log:
+        P("{trait}", "logs", "pops.log"),
+    resources:
+        mem_mb=res("pops", "mem_mb"),
+        runtime=res("pops", "runtime"),
+    shell:
+        "{params.stamp} > {log} && " + PIXI + " -e pops python {input.script} "
+        "--gene_annot_path {params.gene_annot} "
+        "--feature_mat_prefix {params.features} "
+        "--num_feature_chunks {params.chunks} "
+        "--magma_prefix {params.magma_prefix} "
+        "--control_features_path {params.control} "
+        "--out_prefix {params.out_prefix} {params.extra} >> {log} 2>&1"
+
+
+# -----------------------------------------------------------------------------
+# 5. FLAMES
+# -----------------------------------------------------------------------------
+def flames_c95_flag(wc):
+    # FLAMES only skips its internal 95% credible-set subsetting when the flag is
+    # passed explicitly; passing any string (even "True") disables it, so the flag
+    # is omitted entirely when credset_95 is true.
+    return "" if trait_cfg(wc.trait)["flames"]["credset_95"] else "--credset_95 False"
+
+
+def flames_local_annotation_flags(wc):
+    """-cv/-vc for local VEP and -t/-cf for local CADD (both or FLAMES falls back to the API)."""
+    f = trait_cfg(wc.trait)["flames"]
+    flags = []
+    vep = f.get("vep") or {}
+    if vep.get("bin"):
+        # FLAMES runs: {cmd_vep} -i ... -o ... --cache {vep_cache} --assembly ... --offline
+        # through a shell. VEP's --cache takes no value, so the cache directory is passed
+        # via --dir_cache inside the command string; -vc is still given for FLAMES.
+        cmd = [vep["bin"]]
+        if vep.get("cache"):
+            cmd += ["--dir_cache", project_path(vep["cache"])]
+        if vep.get("extra_args"):
+            cmd.append(vep["extra_args"])
+        flags += ["-cv", " ".join(cmd)]
+        if vep.get("cache"):
+            flags += ["-vc", project_path(vep["cache"])]
+    cadd = f.get("cadd") or {}
+    if cadd.get("file"):
+        flags += ["-t", cadd["tabix"], "-cf", project_path(cadd["file"])]
+    return " ".join(shlex.quote(x) for x in flags)
+
+
+def flames_local_annotation_inputs(wc):
+    f = trait_cfg(wc.trait)["flames"]
+    out = {}
+    cache = (f.get("vep") or {}).get("cache")
+    if cache:
+        out["vep_cache"] = project_path(cache)
+    cadd = (f.get("cadd") or {}).get("file")
+    if cadd:
+        out["cadd"] = project_path(cadd)
+        out["cadd_tbi"] = project_path(cadd) + ".tbi"
+    return out
+
+
+def flames_setup(wc):
+    setup = trait_cfg(wc.trait)["flames"].get("setup_cmd") or ""
+    return f"{setup} && " if setup else ""
+
+
+rule flames_annotate:
+    input:
+        unpack(flames_local_annotation_inputs),
+        index=P("{trait}", "flames", "index.tsv"),
+        loci=P("{trait}", "flames", "genomic_loci.tsv"),
+        credset_dir=P("{trait}", "flames", "credsets"),
+        pops=lambda wc: pops_preds(wc.trait),
+        magma_z=lambda wc: magma_prefix(wc.trait) + ".genes.out",
+        magma_tissue=lambda wc: magma_tissue_file(wc.trait),
+    output:
+        touch(P("{trait}", "flames", "annotate", "annotate.done")),
+    params:
+        repo=lambda wc: project_path(trait_cfg(wc.trait)["flames"]["repo"]),
+        outdir=lambda wc: P(wc.trait, "flames", "annotate"),
+        annot=lambda wc: project_path(trait_cfg(wc.trait)["flames"]["annotation_dir"]),
+        build=lambda wc: trait_cfg(wc.trait)["build"],
+        c95=flames_c95_flag,
+        local=flames_local_annotation_flags,
+        setup=flames_setup,
+        stamp=lambda wc: git_stamp("FLAMES", project_path(trait_cfg(wc.trait)["flames"]["repo"])),
+        extra=lambda wc: trait_cfg(wc.trait)["flames"]["annotate_extra_args"],
+    log:
+        P("{trait}", "logs", "flames_annotate.log"),
+    resources:
+        mem_mb=res("flames_annotate", "mem_mb"),
+        runtime=res("flames_annotate", "runtime"),
+    shell:
+        "{params.stamp} > {log} && {params.setup}cd {params.repo} && "
+        + PIXI + " -e flames python FLAMES.py annotate "
+        "-o {params.outdir} -a {params.annot} -p {input.pops} "
+        "-m {input.magma_z} -mt {input.magma_tissue} "
+        "-l {input.loci} -id {input.index} -b {params.build} "
+        "{params.c95} {params.local} {params.extra} >> {log} 2>&1"
+
+
+rule flames_score:
+    input:
+        index=P("{trait}", "flames", "index.tsv"),
+        annotated=P("{trait}", "flames", "annotate", "annotate.done"),
+    output:
+        touch(P("{trait}", "flames", "scores", "scores.done")),
+    params:
+        repo=lambda wc: project_path(trait_cfg(wc.trait)["flames"]["repo"]),
+        outdir=lambda wc: P(wc.trait, "flames", "scores"),
+        extra=lambda wc: trait_cfg(wc.trait)["flames"]["score_extra_args"],
+        stamp=lambda wc: git_stamp("FLAMES", project_path(trait_cfg(wc.trait)["flames"]["repo"])),
+    log:
+        P("{trait}", "logs", "flames_score.log"),
+    resources:
+        mem_mb=res("flames_score", "mem_mb"),
+        runtime=res("flames_score", "runtime"),
+    shell:
+        "{params.stamp} > {log} && cd {params.repo} && " + PIXI + " -e flames python FLAMES.py FLAMES "
+        "-id {input.index} -o {params.outdir} {params.extra} >> {log} 2>&1"

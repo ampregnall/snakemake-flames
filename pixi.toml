@@ -1,0 +1,78 @@
+[workspace]
+name = "flames-pipeline"
+version = "0.1.0"
+description = "Lightweight Snakemake pipeline: GWAS summary statistics -> fine-mapping -> MAGMA -> PoPS -> FLAMES"
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64", "osx-64", "osx-arm64"]
+
+# ---------------------------------------------------------------------------
+# Environments
+#   default : Snakemake orchestration (+ LSF executor plugin)
+#   finemap : lightweight numpy/pandas/scipy env for sumstat prep + ABF fine-mapping
+#   pops    : PoPS gene prioritisation
+#   flames  : FLAMES annotate/score (pinned to the versions FLAMES was built with;
+#             the bundled XGBoost model needs xgboost 1.7.x)
+# ---------------------------------------------------------------------------
+
+[dependencies]
+python = "3.12.*"
+snakemake = ">=9,<10"
+snakemake-executor-plugin-lsf = "*"
+pyyaml = "*"
+
+[feature.finemap.dependencies]
+python = "3.12.*"
+numpy = ">=1.26"
+pandas = ">=2.1"
+scipy = ">=1.11"
+pytest = "*"
+
+[feature.pops.dependencies]
+python = "3.11.*"
+numpy = ">=1.24,<2"
+pandas = ">=2.0,<2.3"
+scipy = ">=1.10,<1.14"
+scikit-learn = ">=1.3,<1.6"
+
+[feature.flames.dependencies]
+python = "3.8.*"
+numpy = "1.24.*"
+pandas = "2.0.3.*"
+scipy = "1.10.*"
+scikit-learn = "1.2.2.*"
+fastparquet = "*"
+pyarrow = "*"
+requests = "*"
+htslib = "*"            # provides tabix for local CADD lookups
+
+[feature.flames.pypi-dependencies]
+pyliftover = "==0.4"
+xgboost = "==1.7.5"
+
+[environments]
+default = { solve-group = "default" }
+finemap = { features = ["finemap"], no-default-feature = true }
+pops = { features = ["pops"], no-default-feature = true }
+flames = { features = ["flames"], no-default-feature = true }
+
+# ---------------------------------------------------------------------------
+# Tasks
+# ---------------------------------------------------------------------------
+[tasks]
+# Clone / check out the pinned FLAMES and PoPS commits (tools.yaml) into resources/
+setup = { cmd = "python workflow/tools.py sync" }
+# Verify resources/ matches tools.yaml
+check-tools = { cmd = "python workflow/tools.py check" }
+# Move a pin: `pixi run pin FLAMES <branch|tag|sha> [--url <fork url>]`
+pin = { cmd = "python workflow/tools.py pin" }
+# Build all environments up-front (useful before submitting to a cluster)
+install-all = { cmd = "pixi install -e default && pixi install -e finemap && pixi install -e pops && pixi install -e flames" }
+# Run the pipeline: `pixi run flames --configfile config/my_config.yaml --cores 4`
+flames = { cmd = "snakemake -s workflow/Snakefile" }
+# Dry run: `pixi run dry-run --configfile config/my_config.yaml`
+dry-run = { cmd = "snakemake -s workflow/Snakefile -n -p" }
+# Run on LSF: `pixi run flames-lsf --configfile config/my_config.yaml`
+flames-lsf = { cmd = "snakemake -s workflow/Snakefile --workflow-profile profiles/lsf" }
+
+[feature.finemap.tasks]
+test = { cmd = "pytest -q tests" }
