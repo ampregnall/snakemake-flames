@@ -133,6 +133,14 @@ def trait_cfg(trait):
     return merged
 
 
+VEP_FORBIDDEN = {
+    "--tab", "--vcf", "--json", "--fields", "--pick", "--pick_allele", "--per_gene",
+    "--pick_allele_gene", "--most_severe", "--summary", "--flag_pick",
+    "-i", "--input_file", "-o", "--output_file", "--assembly", "-a", "--cache", "--offline",
+    "--dir_cache", "--dir",
+}
+
+
 def validate(trait):
     c = trait_cfg(trait)
     mode = c["mode"]
@@ -174,6 +182,15 @@ def validate(trait):
     vep = c["flames"]["vep"] or {}
     if vep.get("cache") and not vep.get("bin"):
         raise WorkflowError(f"[{trait}] flames.vep.cache is set but flames.vep.bin is not")
+    # FLAMES parses VEP's default output (#Uploaded_variation, Gene, Extra/IMPACT) and sets
+    # input, output, assembly and offline mode itself; these flags would break or skew that.
+    vep_cmd = f"{vep.get('bin') or ''} {vep.get('extra_args') or ''}".split()
+    bad = sorted({a for a in vep_cmd if a.split("=")[0] in VEP_FORBIDDEN})
+    if bad:
+        raise WorkflowError(
+            f"[{trait}] flames.vep must not include {bad}: FLAMES sets input/output/assembly itself "
+            "and needs VEP's default output with every consequence (no --tab/--fields/--pick)."
+        )
     cadd = c["flames"]["cadd"] or {}
     if cadd.get("file") and not cadd.get("tabix"):
         raise WorkflowError(f"[{trait}] flames.cadd.file needs flames.cadd.tabix")
@@ -511,17 +528,14 @@ def flames_local_annotation_flags(wc):
     flags = []
     vep = f.get("vep") or {}
     if vep.get("bin"):
-        # FLAMES runs: {cmd_vep} -i ... -o ... --cache {vep_cache} --assembly ... --offline
-        # through a shell. VEP's --cache takes no value, so the cache directory is passed
-        # via --dir_cache inside the command string; -vc is still given for FLAMES.
-        cmd = [vep["bin"]]
-        if vep.get("cache"):
-            cmd += ["--dir_cache", project_path(vep["cache"])]
-        if vep.get("extra_args"):
-            cmd.append(vep["extra_args"])
-        flags += ["-cv", " ".join(cmd)]
-        if vep.get("cache"):
-            flags += ["-vc", project_path(vep["cache"])]
+        # FLAMES runs (shell=True):
+        #   {cmd_vep} -i IN -o OUT --cache {vep_cache} --assembly B --offline --force_overwrite
+        # VEP's --cache takes no value, so vep_cache is passed as "--dir_cache <dir>", giving a
+        # valid "--cache --dir_cache <dir>". The `=` form lets argparse accept a value starting
+        # with "--". bin may be multi-word, e.g. "apptainer exec img.sif vep".
+        cmd = " ".join(x for x in [vep["bin"], vep.get("extra_args") or ""] if x)
+        cache = f"--dir_cache {shlex.quote(project_path(vep['cache']))}" if vep.get("cache") else ""
+        flags += ["-cv", cmd, f"--vep_cache={cache}"]
     cadd = f.get("cadd") or {}
     if cadd.get("file"):
         flags += ["-t", cadd["tabix"], "-cf", project_path(cadd["file"])]

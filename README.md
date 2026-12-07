@@ -147,10 +147,24 @@ results/<trait>/
 * **Local VEP / CADD** (`flames.vep`, `flames.cadd`): without them FLAMES calls the
   Ensembl VEP and CADD web APIs for every credible-set variant, which is slow and fails on
   nodes without internet. Local CADD needs a tabix-indexed file (`.tbi` alongside);
-  `tabix` ships in the `flames` env. Local VEP needs your own VEP install + offline cache
-  for the same build. The cache dir is passed as `--dir_cache` in the VEP command, because
-  FLAMES's own `--cache <dir>` doesn't set it. Variants missing from the CADD file
-  (e.g. indels when only the SNV file is supplied) score 0.
+  `tabix` ships in the `flames` env. Local VEP needs a VEP install or container plus an
+  offline cache for the same build; `vep.bin` may be multi-word, e.g. on LPC:
+
+  ```yaml
+  flames:
+    setup_cmd: "module load apptainer"
+    vep:
+      bin: "apptainer exec --bind /static /appl/containers/vep113.sif vep"
+      cache: /static/vepcache113
+  ```
+
+  FLAMES builds the rest of the command itself (`-i/-o`, `--assembly`, `--offline`) and
+  parses VEP's *default* output (`Gene`, `Extra`/`IMPACT`) across *all* consequences, so
+  `--tab`, `--fields`, `--pick` and similar flags are rejected. FLAMES writes VEP's temp
+  files to `$TMPDIR` (default `/tmp`); if your scheduler points `TMPDIR` elsewhere
+  (e.g. `/scratch`), bind that into the container too (`--bind /static,/scratch`).
+  Variants missing from the CADD file (e.g. indels when only the SNV file is supplied)
+  score 0.
 * **Re-running FLAMES annotate**: FLAMES skips loci whose annotated file already exists.
   Delete `results/<trait>/flames/annotate/` to force re-annotation.
 * **Environments**: `default` (Snakemake + LSF plugin), `finemap`, `pops` (numpy<2,

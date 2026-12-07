@@ -114,9 +114,11 @@ flames:
   # Local VEP / CADD. Leave unset and FLAMES queries the Ensembl VEP and CADD web APIs
   # once per credible-set variant: slow, and fails on compute nodes without internet.
   vep:
-    bin: null             # e.g. /path/to/ensembl-vep/vep  (or "vep" if on PATH / via setup_cmd)
-    cache: /static/vepcache113/           # VEP cache dir (passed as --dir_cache); must match `build`
-    extra_args: ""        # appended to the VEP command, e.g. "--cache_version 110 --fork 4"
+    bin: null             # e.g. /path/to/ensembl-vep/vep, or a container:
+                          #   "apptainer exec --bind /static /appl/containers/vep113.sif vep"
+    cache: /static/vepcache113/   # VEP cache dir (passed as --dir_cache); must match `build`
+    extra_args: ""        # e.g. "--fork 4". Do NOT add --tab/--fields/--pick or
+                          # input/output/assembly/cache flags: FLAMES sets those itself.
   cadd:
     file: null            # tabix-indexed CADD file matching `build`, e.g. whole_genome_SNVs.tsv.gz
     tabix: tabix          # tabix is provided by the flames pixi env
