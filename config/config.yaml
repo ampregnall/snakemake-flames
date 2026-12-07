@@ -109,13 +109,12 @@ flames:
   repo: resources/FLAMES                  # pinned in tools.yaml; checked out by `pixi run setup`
   annotation_dir: /project/damrauer_shared/Users/ampregnall/flames/meta/Annotation_data
   credset_95: false       # false: use the credible sets as supplied (99% by default here)
-  setup_cmd: ""           # run before FLAMES annotate, e.g. "module load vep/110"
+  setup_cmd: "module load apptainer"   # run before FLAMES annotate
 
   # Local VEP / CADD. Leave unset and FLAMES queries the Ensembl VEP and CADD web APIs
   # once per credible-set variant: slow, and fails on compute nodes without internet.
   vep:
-    bin: null             # e.g. /path/to/ensembl-vep/vep, or a container:
-                          #   "apptainer exec --bind /static /appl/containers/vep113.sif vep"
+    bin: "apptainer exec --bind /static /appl/containers/vep113.sif vep"   # or /path/to/ensembl-vep/vep
     cache: /static/vepcache113/   # VEP cache dir (passed as --dir_cache); must match `build`
     extra_args: ""        # e.g. "--fork 4". Do NOT add --tab/--fields/--pick or
                           # input/output/assembly/cache flags: FLAMES sets those itself.

@@ -168,8 +168,9 @@ results/<trait>/
 * **Re-running FLAMES annotate**: FLAMES skips loci whose annotated file already exists.
   Delete `results/<trait>/flames/annotate/` to force re-annotation.
 * **Environments**: `default` (Snakemake + LSF plugin), `finemap`, `pops` (numpy<2,
-  pandas<2.3 for the 2020-era PoPS code), and `flames` (Python 3.8, xgboost 1.7.5 and
-  scikit-learn 1.2.2, as pinned by FLAMES, so its bundled model loads). Each rule calls
+  pandas<2.3 for the 2020-era PoPS code), and `flames` (Python 3.10, xgboost 1.7.5 and
+  scikit-learn 1.2.2, as pinned by FLAMES, so its bundled model loads; `src/` of the
+  FLAMES checkout is put on `PYTHONPATH`). Each rule calls
   `pixi run -e <env>`. Run `pixi run install-all` before cluster runs so parallel jobs
   don't race to build environments.
 * **Tests**: `pixi run -e finemap test` runs synthetic end-to-end tests of the

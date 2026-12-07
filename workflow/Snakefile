@@ -240,6 +240,11 @@ def check_pinned_tools():
 check_pinned_tools()
 
 
+# Newer FLAMES checkouts keep helper modules in src/flames (imported as `flames.*`);
+# put src/ on the import path. Harmless for older checkouts without src/.
+FLAMES_PY = 'PYTHONPATH="$PWD/src${{PYTHONPATH:+:$PYTHONPATH}}" ' + PIXI + " -e flames python"
+
+
 def git_stamp(label, repo):
     """Shell snippet recording the exact tool commit (and -dirty) at the top of a log."""
     return f'echo "{label} commit: $(git -C {shlex.quote(repo)} describe --always --dirty --abbrev=40)"'
@@ -588,7 +593,7 @@ rule flames_annotate:
         runtime=res("flames_annotate", "runtime"),
     shell:
         "{params.stamp} > {log} && {params.setup}cd {params.repo} && "
-        + PIXI + " -e flames python FLAMES.py annotate "
+        + FLAMES_PY + " FLAMES.py annotate "
         "-o {params.outdir} -a {params.annot} -p {input.pops} "
         "-m {input.magma_z} -mt {input.magma_tissue} "
         "-l {input.loci} -id {input.index} -b {params.build} "
@@ -612,5 +617,5 @@ rule flames_score:
         mem_mb=res("flames_score", "mem_mb"),
         runtime=res("flames_score", "runtime"),
     shell:
-        "{params.stamp} > {log} && cd {params.repo} && " + PIXI + " -e flames python FLAMES.py FLAMES "
+        "{params.stamp} > {log} && cd {params.repo} && " + FLAMES_PY + " FLAMES.py FLAMES "
         "-id {input.index} -o {params.outdir} {params.extra} >> {log} 2>&1"

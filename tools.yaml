@@ -7,7 +7,7 @@
 
 FLAMES:
   url: https://github.com/ampregnall/FLAMES.git
-  commit: 40fa08e
+  commit: 40fa08e6467fa1795fedbdd43cebbe6daabe44f3   # feat/restructure
   path: resources/FLAMES
 
 pops:
