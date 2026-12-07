@@ -81,14 +81,14 @@ finemap:
 # -----------------------------------------------------------------------------
 magma:
   bin: magma
-  setup_cmd: ""             # e.g. "module load magma/1.07a"
-  bfile: /path/to/MAGMA/1000G_GRCh38/1000G_all_hg38
-  gene_annot: /path/to/MAGMA/1000G_GRCh38/GRCh38.genes.ensg.genes.annot
+  setup_cmd: "module load magma/1.07a"             # e.g. "module load magma/1.07a"
+  bfile: /project/voltron/Resources/MAGMA/1000G_GRCh38/1000G_all_hg38
+  gene_annot: /project/voltron/Resources/MAGMA/1000G_GRCh38/GRCh38.genes.ensg.genes.annot
   # Or leave gene_annot null and build it from a gene location file:
   gene_loc: null            # e.g. /path/to/ENSGv110.coding.genes.txt
   annotate_window: ""       # e.g. "35,10" (kb up/downstream) for magma --annotate
   gene_model: snp-wise=mean
-  gene_covar: /path/to/FLAMES_data/gtex_v8_ts_avg_log2TPM.txt
+  gene_covar: /project/damrauer_shared/Users/ampregnall/flames/meta/gtex_v8_ts_avg_log2TPM.txt
   extra_args: ""
 
 # -----------------------------------------------------------------------------
@@ -96,10 +96,10 @@ magma:
 # -----------------------------------------------------------------------------
 pops:
   script: resources/pops/pops.py          # pinned in tools.yaml; checked out by `pixi run setup`
-  gene_annot: /path/to/pops_features_full/gene_annot.txt
-  feature_prefix: /path/to/pops_features_full/munged_features/pops_features
+  gene_annot: /project/damrauer_shared/Users/ampregnall/flames/meta/pops_features_full/gene_annot.txt
+  feature_prefix: /project/damrauer_shared/Users/ampregnall/flames/meta/pops_features_full/munged_features/pops_features
   num_feature_chunks: 116                 # 116 = full feature set; 99 = pathway-naive
-  control_features: /path/to/pops_features_full/control.features
+  control_features: /project/damrauer_shared/Users/ampregnall/flames/meta/pops_features_full/control.features
   extra_args: ""
 
 # -----------------------------------------------------------------------------
@@ -107,7 +107,7 @@ pops:
 # -----------------------------------------------------------------------------
 flames:
   repo: resources/FLAMES                  # pinned in tools.yaml; checked out by `pixi run setup`
-  annotation_dir: /path/to/Annotation_data
+  annotation_dir: /project/damrauer_shared/Users/ampregnall/flames/meta/Annotation_data
   credset_95: false       # false: use the credible sets as supplied (99% by default here)
   setup_cmd: ""           # run before FLAMES annotate, e.g. "module load vep/110"
 
@@ -115,7 +115,7 @@ flames:
   # once per credible-set variant: slow, and fails on compute nodes without internet.
   vep:
     bin: null             # e.g. /path/to/ensembl-vep/vep  (or "vep" if on PATH / via setup_cmd)
-    cache: null           # VEP cache dir (passed as --dir_cache); must match `build`
+    cache: /static/vepcache113/           # VEP cache dir (passed as --dir_cache); must match `build`
     extra_args: ""        # appended to the VEP command, e.g. "--cache_version 110 --fork 4"
   cadd:
     file: null            # tabix-indexed CADD file matching `build`, e.g. whole_genome_SNVs.tsv.gz

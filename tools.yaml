@@ -6,8 +6,8 @@
 # This resolves the ref to a full SHA, rewrites the entry below and checks it out.
 
 FLAMES:
-  url: https://github.com/Marijn-Schipper/FLAMES.git
-  commit: 159e83a6c6bc5ad42e5f8b7e5b4722a727575935
+  url: https://github.com/ampregnall/FLAMES.git
+  commit: 40fa08e
   path: resources/FLAMES
 
 pops:
