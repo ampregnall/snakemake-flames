@@ -78,7 +78,9 @@ DEFAULTS = {
         "setup_cmd": "",
         # Local VEP / CADD. Unset -> FLAMES queries the Ensembl VEP / CADD web APIs per variant.
         "vep": {"bin": None, "cache": None, "extra_args": ""},
-        "cadd": {"file": None, "tabix": "tabix"},
+        # files: list of tabix-indexed CADD files (e.g. SNVs + indels); `file` is a
+        # single-file alias kept for older configs.
+        "cadd": {"files": [], "file": None, "tabix": "tabix"},
         "annotate_extra_args": "",
         "score_extra_args": "",
     },
@@ -141,6 +143,15 @@ VEP_FORBIDDEN = {
 }
 
 
+def cadd_files(flames_cfg):
+    """All configured CADD files (cadd.files list plus the legacy single cadd.file)."""
+    cadd = flames_cfg.get("cadd") or {}
+    files = list(cadd.get("files") or [])
+    if cadd.get("file"):
+        files.append(cadd["file"])
+    return [project_path(f) for f in files]
+
+
 def validate(trait):
     c = trait_cfg(trait)
     mode = c["mode"]
@@ -192,8 +203,10 @@ def validate(trait):
             "and needs VEP's default output with every consequence (no --tab/--fields/--pick)."
         )
     cadd = c["flames"]["cadd"] or {}
-    if cadd.get("file") and not cadd.get("tabix"):
-        raise WorkflowError(f"[{trait}] flames.cadd.file needs flames.cadd.tabix")
+    if not isinstance(cadd.get("files") or [], list):
+        raise WorkflowError(f"[{trait}] flames.cadd.files must be a list of paths")
+    if cadd_files(c["flames"]) and not cadd.get("tabix"):
+        raise WorkflowError(f"[{trait}] flames.cadd.files needs flames.cadd.tabix")
 
 
 for _t in TRAITS:
@@ -541,9 +554,13 @@ def flames_local_annotation_flags(wc):
         cmd = " ".join(x for x in [vep["bin"], vep.get("extra_args") or ""] if x)
         cache = f"--dir_cache {shlex.quote(project_path(vep['cache']))}" if vep.get("cache") else ""
         flags += ["-cv", cmd, f"--vep_cache={cache}"]
-    cadd = f.get("cadd") or {}
-    if cadd.get("file"):
-        flags += ["-t", cadd["tabix"], "-cf", project_path(cadd["file"])]
+    files = cadd_files(f)
+    if files:
+        # FLAMES runs `{tabix} {CADD_file} {region}` through a shell and takes one file.
+        # Pass a wrapper as "tabix" and all files as "CADD_file"; the wrapper queries each
+        # file and maps FLAMES's chr 23 to CADD's X. Both values are shell-expanded.
+        tabix = f"CADD_TABIX={shlex.quote(f['cadd']['tabix'])} {shlex.quote(os.path.join(SCRIPTS, 'cadd_tabix.sh'))}"
+        flags += ["-t", tabix, "-cf", " ".join(shlex.quote(x) for x in files)]
     return " ".join(shlex.quote(x) for x in flags)
 
 
@@ -553,10 +570,9 @@ def flames_local_annotation_inputs(wc):
     cache = (f.get("vep") or {}).get("cache")
     if cache:
         out["vep_cache"] = project_path(cache)
-    cadd = (f.get("cadd") or {}).get("file")
-    if cadd:
-        out["cadd"] = project_path(cadd)
-        out["cadd_tbi"] = project_path(cadd) + ".tbi"
+    for i, path in enumerate(cadd_files(f)):
+        out[f"cadd_{i}"] = path
+        out[f"cadd_{i}_tbi"] = path + ".tbi"
     return out
 
 

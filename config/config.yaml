@@ -119,7 +119,9 @@ flames:
     extra_args: ""        # e.g. "--fork 4". Do NOT add --tab/--fields/--pick or
                           # input/output/assembly/cache flags: FLAMES sets those itself.
   cadd:
-    file: null            # tabix-indexed CADD file matching `build`, e.g. whole_genome_SNVs.tsv.gz
+    files: []             # tabix-indexed CADD files matching `build` (.tbi alongside), e.g.
+                          #   - /path/to/CADD/GRCh38/whole_genome_SNVs.tsv.gz
+                          #   - /path/to/CADD/GRCh38/gnomad.genomes.r4.0.indel.tsv.gz
     tabix: tabix          # tabix is provided by the flames pixi env
   annotate_extra_args: "" # e.g. "-f 750000"
   score_extra_args: ""    # e.g. "-w 0.725"

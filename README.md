@@ -146,7 +146,7 @@ results/<trait>/
   the credible sets as given. Set it to `true` to let FLAMES apply its own 95% trimming.
 * **Local VEP / CADD** (`flames.vep`, `flames.cadd`): without them FLAMES calls the
   Ensembl VEP and CADD web APIs for every credible-set variant, which is slow and fails on
-  nodes without internet. Local CADD needs a tabix-indexed file (`.tbi` alongside);
+  nodes without internet. Local CADD needs tabix-indexed files (`.tbi` alongside);
   `tabix` ships in the `flames` env. Local VEP needs a VEP install or container plus an
   offline cache for the same build; `vep.bin` may be multi-word, e.g. on LPC:
 
@@ -163,8 +163,19 @@ results/<trait>/
   `--tab`, `--fields`, `--pick` and similar flags are rejected. FLAMES writes VEP's temp
   files to `$TMPDIR` (default `/tmp`); if your scheduler points `TMPDIR` elsewhere
   (e.g. `/scratch`), bind that into the container too (`--bind /static,/scratch`).
-  Variants missing from the CADD file (e.g. indels when only the SNV file is supplied)
-  score 0.
+  CADD takes a list of files, typically the SNV and indel files:
+
+  ```yaml
+  flames:
+    cadd:
+      files:
+        - /path/to/CADD/GRCh38/whole_genome_SNVs.tsv.gz
+        - /path/to/CADD/GRCh38/gnomad.genomes.r4.0.indel.tsv.gz
+  ```
+
+  FLAMES itself accepts one CADD file, so the pipeline hands it
+  `workflow/scripts/cadd_tabix.sh` as its "tabix". The wrapper queries every file and maps
+  FLAMES's chromosome `23` to CADD's `X`. Variants in none of the files score 0.
 * **Re-running FLAMES annotate**: FLAMES skips loci whose annotated file already exists.
   Delete `results/<trait>/flames/annotate/` to force re-annotation.
 * **Environments**: `default` (Snakemake + LSF plugin), `finemap`, `pops` (numpy<2,
